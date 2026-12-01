@@ -104,15 +104,21 @@ if(TLK_BUILD_HOSTS)
     tlk_use_patched_runtime_sources(SNESRECOMP_RUNNER_SOURCES)
 
     set(TLK_RUNNER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/runner")
-    set(TLK_COMMON_SOURCES
-        ${SNESRECOMP_RUNNER_SOURCES}
+    # The core both hosts compile. The build id hashes its runner files, so code a save state depends on goes here,
+    # never in one host's own list.
+    set(TLK_CORE_RUNNER_SOURCES
         ${TLK_RUNNER_DIR}/tlk_game.c
         ${TLK_RUNNER_DIR}/tlk_decomp.c
         ${TLK_RUNNER_DIR}/aot_pace.c
         ${TLK_RUNNER_DIR}/tlk_fiber.c
         ${TLK_RUNNER_DIR}/tlk_savestate.c
         ${TLK_RUNNER_DIR}/tlk_wide.c
-        ${TLK_RUNNER_DIR}/host_contract.c)
+        ${TLK_RUNNER_DIR}/host_contract.c
+        ${TLK_RUNNER_DIR}/headless_host.c
+        ${TLK_RUNNER_DIR}/verified_rom.c)
+    set(TLK_COMMON_SOURCES ${SNESRECOMP_RUNNER_SOURCES} ${TLK_CORE_RUNNER_SOURCES})
+    # Hunks to snesrecomp's presenter. They change only how the picture is drawn, so the build id leaves them out.
+    set(TLK_FRONT_END_HUNKS opengl.hunks)
 
     function(tlk_configure_target target)
         target_include_directories(${target} PRIVATE
@@ -136,9 +142,7 @@ if(TLK_BUILD_HOSTS)
     add_executable(tlk_headless ${TLK_COMMON_SOURCES}
         ${TLK_RUNNER_DIR}/headless_main.c
         ${TLK_RUNNER_DIR}/tlk_rommap.c
-        ${TLK_RUNNER_DIR}/tlk_callpair.c
-        ${TLK_RUNNER_DIR}/headless_host.c
-        ${TLK_RUNNER_DIR}/verified_rom.c)
+        ${TLK_RUNNER_DIR}/tlk_callpair.c)
     tlk_configure_target(tlk_headless)
     snesrecomp_target_mmx_config(tlk_headless)
     # common_rtl.c includes the SDL compat header; no window is ever opened.
@@ -153,9 +157,7 @@ if(TLK_BUILD_HOSTS)
         ${TLK_RUNNER_DIR}/tlk_touch.c
         ${TLK_RUNNER_DIR}/tlk_scanlines.c
         ${TLK_RUNNER_DIR}/tlk_video.c
-        ${TLK_RUNNER_DIR}/tlk_assets.c
-        ${TLK_RUNNER_DIR}/headless_host.c
-        ${TLK_RUNNER_DIR}/verified_rom.c)
+        ${TLK_RUNNER_DIR}/tlk_assets.c)
     if(ANDROID)
         # SDLActivity loads the game as libmain.so and calls its main.
         add_library(tlk_sdl SHARED ${TLK_SDL_SOURCES})
@@ -213,10 +215,19 @@ if(TLK_BUILD_HOSTS)
         string(APPEND tlk_layout le)
     endif()
     set(tlk_build_id_dir "${CMAKE_CURRENT_BINARY_DIR}/tlk_build_id")
+    set(tlk_build_id_core "")
+    foreach(f IN LISTS TLK_CORE_RUNNER_SOURCES)
+        file(RELATIVE_PATH f "${CMAKE_CURRENT_SOURCE_DIR}" "${f}")
+        list(APPEND tlk_build_id_core "${f}")
+    endforeach()
+    list(JOIN tlk_build_id_core "," tlk_build_id_core)
+    list(JOIN TLK_FRONT_END_HUNKS "," tlk_build_id_front_end_hunks)
     add_custom_target(tlk_build_id
         COMMAND "${CMAKE_COMMAND}" -DROOT=${CMAKE_CURRENT_SOURCE_DIR} -DGEN=${TLK_SNESRECOMP_GEN_DIR}
             -DRUNTIME=${CMAKE_CURRENT_SOURCE_DIR}/snesrecomp/runner/src
-            -DOUT=${tlk_build_id_dir}/tlk_build_id.h -DLAYOUT=${tlk_layout} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/TlkBuildId.cmake
+            -DOUT=${tlk_build_id_dir}/tlk_build_id.h -DLAYOUT=${tlk_layout}
+            -DCORE=${tlk_build_id_core} -DFRONT_END_HUNKS=${tlk_build_id_front_end_hunks}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/TlkBuildId.cmake
         BYPRODUCTS "${tlk_build_id_dir}/tlk_build_id.h"
         VERBATIM)
     add_dependencies(tlk_sdl tlk_build_id)
@@ -299,6 +310,7 @@ if(NOT ANDROID)
     add_test(NAME tlk_saveinfo COMMAND tlk_saveinfo_test "${tlk_saveinfo_dir}")
     add_test(NAME tlk_build_id COMMAND "${CMAKE_COMMAND}" -DSCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/cmake/TlkBuildId.cmake
         -DWORK=${CMAKE_CURRENT_BINARY_DIR}/tlk_build_id_test.d -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/tlk_build_id_test.cmake)
+    set_tests_properties(tlk_build_id PROPERTIES TIMEOUT 60)   # an include cycle the script failed to stop would hang
     if(CMAKE_HOST_UNIX)
         add_test(NAME install_linux_host
             COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/install_linux_host_test.sh
