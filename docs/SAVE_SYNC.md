@@ -3,7 +3,7 @@
 A savestate moves between machines as it is. The same code on a Linux PC (GCC, x86_64) and on an Android phone
 (clang, arm64) writes states the other loads and plays on from identically, frame and WRAM hashes included
 (`scripts/check_cross_device_state.sh`). The files differ only in `CpuState.ram`, a host pointer that a load replaces
-with its own. So a state's build id names the code and the data layout (`57c0c56d30d6-lp64le`), not the platform.
+with its own. So a state's build id names the core code and the data layout (`57c0c56d30d6-lp64le`), not the platform.
 Linux, Android, and macOS on Apple Silicon share `lp64le`. The MinGW Windows build is `llp64le` and keeps its own
 states.
 

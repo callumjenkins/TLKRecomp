@@ -2874,3 +2874,42 @@ scripts/build_android.sh                                           BUILD SUCCESS
 Checked on the Fold 7 over adb: PVM draws the title with no overlay over it, and the Graphics page shows Scanlines
 and HD Mode 7 greyed out with their notes. The phone's Scanlines note was shortened to fit the row. The states saved
 by the earlier build show as "another build's", as the build id intends.
+
+## Task BUILDID: the build id hashes the core, not the front end
+
+The build id named every file in `runner/`, so a change to a menu, the ROM prompt, a shader or the touch pad made
+every save on every device unloadable. A state is the SNES machine, timing residue and the resume PC, and the
+cross-device check already showed two different binaries resume each other's states exactly (task SYNC). What a state
+depends on is the code that writes it and resumes from it.
+
+`cmake/TlkBuildId.cmake` now hashes the generated C, all of snesrecomp's `runner/src`, every hunk except
+`opengl.hunks` (snesrecomp's presenter), the runner files in `TLK_CORE_RUNNER_SOURCES`, and every `runner/` header
+that those files, the runtime, or a hashed hunk include, followed through headers. The runtime includes
+`variables.h` by name. `TLK_CORE_RUNNER_SOURCES` is our part of `TLK_COMMON_SOURCES`, the code both hosts compile.
+`headless_host.c` and `verified_rom.c`, which both hosts already listed, moved into it. Code a state depends on
+belongs there, never in `tlk_sdl`'s own list. A new hunk is hashed until it is named as front end. The new id is
+`36c72ea8af2e-lp64le`, so saves from `7f25d1784775` end with this build.
+
+Over the 55 commits since 2026-10-28 the old rule gives 22 ids and the new one 3: the Android line before `60f325f`
+(a `tlk_fiber.c` change), `main` before the Android merge brought that change in, and everything since, `HEAD`
+included.
+
+A state from a binary built at `22036c7`, before the scanline, ROM prompt and preset front-end work, resumes in
+`HEAD`'s binary exactly. Its sidecar was moved aside, since it names the old rule's id:
+
+```
+22036c7 tlk_sdl (old id 2eaee4276992) --save-at 3000, run to 6000   f6000 d4d83ed6 wram 6a1b5497
+HEAD tlk_sdl --frames 6000                                          f6000 d4d83ed6 wram 6a1b5497
+HEAD tlk_sdl --load <22036c7 state> --frames 6000                   f6000 d4d83ed6 wram 6a1b5497
+new script over the 22036c7 and HEAD trees                          36c72ea8af2e-lp64le both
+scripts/build_android.sh                                            build 36c72ea8af2e-lp64le
+ctest                                                               9/9
+scripts/compare_modes.sh 600 3000                                   MATCH (57ccb8d5, c897f389)
+remap self-test                                                     PASS (0 failed)
+uvx pytest -q sync/tests                                            83 passed
+```
+
+`tests/tlk_build_id_test.cmake` checks that a front-end file, a header only the front end includes, and a front-end
+hunk keep the id. A core file, its header, a header reached through another, a header the runtime or a hunk
+includes, an indented include, and a new hunk each change it. The order of the core list doesn't, and a run with no
+core list or with a core file that doesn't exist fails.

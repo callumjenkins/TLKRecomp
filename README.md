@@ -132,9 +132,10 @@ B goes back, Start closes.
 
 Save states are `tlk_slot1.state` .. `tlk_slot4.state`, in the same folder as the ini, and the menu's first section,
 Save states, saves and loads them too. Each has a `.png` of the screen and a `.json` naming the level, the time
-and the build that wrote it. A state only loads in a build of the same code and data layout (`tlk_sdl
---build-id` prints the id, then the git version, which is only a label), so Linux, Android, and macOS on Apple
-Silicon share states and Windows keeps its own; one from another build is refused, and one with no `.json`, from an earlier build, loads as before. `autosave_seconds = N` in the ini
+and the build that wrote it. A state only loads in a build of the same core code and data layout (`tlk_sdl
+--build-id` prints the id, then the git version, which is only a label). The core is the generated C, the snesrecomp
+runtime and our hunks to it, and the runner files both hosts compile, so a change to the menus, the shaders or the
+touch controls keeps every state. Linux, Android, and macOS on Apple Silicon share states, and Windows keeps its own. One from another build is refused, and one with no `.json`, from an earlier build, loads as before. `autosave_seconds = N` in the ini
 also writes `tlk_autosave.state` every N seconds of play inside a level and on quitting; it is off by default on
 the desktop and every 60 seconds on Android.
 

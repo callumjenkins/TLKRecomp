@@ -96,6 +96,8 @@ $TLK_SDL_INI). The menu's font is in assets/fonts; keep that folder
 next to the program too.
 
 Save states are tlk_slot1.state .. tlk_slot4.state next to the ini. They
-only load in the same build that wrote them.
+only load in a build with the same game code and data layout, so Windows
+keeps its own. An update that changes only the menus, the shaders or the
+touch controls keeps them.
 
 See LICENSE-NOTES.txt before sharing this build.
