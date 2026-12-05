@@ -2963,3 +2963,31 @@ tlk_sdl --rewind-view 3000:25 --dump-window, desktop        filmstrip as designe
 Not run here: the 6987M gates and All Bugs against BizHawk (no movies or BizHawk RAM logs on this machine), the
 Windows build (no MinGW here), the cross-device check, and rewind on the phone. The core gates ran before a
 comment-only edit to the savestate header, which moved the id from `97f302b4a79f` to the one above.
+
+## Task RL: a live state load drew every other frame from the run it left
+
+Reported on the Fold: after a rewind, a background layer flickered. Frames are drawn from the PPU's raster journal
+(`ppu_rasterRenderBegin` in snesrecomp's `ppu.c`): the register state each of the last two fields started with,
+plus the writes made during them, replayed line by line. A state load replaced the PPU but left both fields, so
+in a scene that writes registers mid-frame the host went on replaying the abandoned run's writes. In the bonus
+stage at the start of `l10_random.tape` that drew every other frame with no background at all. WRAM stayed the same
+as a straight run's, and so did every frame hash the gates took, because their scenes write no registers mid-frame.
+A slot load (F5-F8, F9) did the same; only a load in a fresh process, before the journal arms, was clean. Rewind
+made it common, since every rewind is a live load.
+
+`tlk_state_load_mem` now calls `ppu_rasterReset()` after the load, as `snes.c` does when it builds a machine, so
+the next frame re-arms the journal from the loaded PPU. Build id `66756a32043e-lp64le`.
+
+```
+l10_random, rewind 2001:20 to 1884, frames 1885-1901       before: odd frames differ from a straight run; after: none
+same, save at 1884 and live load at 2001                   before: the same frames differ; after: none
+16 rewinds on each l00-l13 random tape, every 5th frame    before: 2 to 40 frames differ per level; after: 0
+scripts/check_rewind.sh (two new picture checks)           without the fix REWIND MISMATCH; with it REWIND MATCH
+cd build && ctest                                          10/10
+tlk_sdl --selftest-remap                                   PASS (0 failed)
+scripts/compare_modes.sh 600 3000                          MATCH (57ccb8d5, c897f389)
+scripts/check_state_resume.sh l05_random 9000 ...          RESUME MATCH
+scripts/check_idle_lle.sh                                  IDLE MATCH
+```
+
+The new checks in `check_rewind.sh` need `build/playtapes/l10_random.tape` and print SKIP without it.
