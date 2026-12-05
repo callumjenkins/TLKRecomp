@@ -47,6 +47,8 @@
  *   --invul N             with --practice-level: debug-menu INVUL 0 off, 1 health, 2 lives
  *   --dump-window path    write the last presented window as PNG (with OpenGL: the
  *                         whole window at its size, shader and menu included)
+ *   --rewind-at F:K,...   after frame F, rewind K entries (proof runs)
+ *   --rewind-view F:K     after frame F, open the filmstrip K entries back (screenshots)
  *   --selftest-remap      drive the menu/remap/hotplug code with synthetic SDL
  *                         events and a virtual gamepad, print PASS/FAIL, exit
  *   --list-drivers        print the SDL version and the video/audio drivers
@@ -63,7 +65,8 @@
  * right stick click) for turbo: turbo_speed times faster, 4 by default, sound
  * muted; rebindable on the Controls page. Practice mode (menu, speedrun =
  * practice) adds a level timer, lag counter, input display and best times; F9
- * restarts the level. Tab or Esc
+ * restarts the level. Backspace opens the rewind filmstrip (also Save states >
+ * Rewind): Left/Right step 0.1 s, Up/Down 1 s, Enter plays on from there. Tab or Esc
  * opens the settings menu (emulation pauses): arrows move and change values,
  * Enter selects, Esc or Backspace goes back and closes, Tab closes; System >
  * Quit (pressed twice) quits. Every change applies at once and is saved to the
@@ -90,6 +93,7 @@
 #include "verified_rom.h"
 #include "tlk_font8x8.h"
 #include "tlk_savestate.h"
+#include "tlk_rewind.h"
 #include "tlk_saveinfo.h"
 #include "tlk_build_id.h"
 #include "tlk_wide.h"
@@ -124,6 +128,13 @@ void TlkAssetPath(const char *rel, char *out, size_t n);           /* tlk_assets
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <io.h>
+#define TruncateFile(f, n) _chsize(_fileno(f), (long)(n))
+#else
+#include <unistd.h>
+#define TruncateFile(f, n) ftruncate(fileno(f), (off_t)(n))
+#endif
 #include "tlk_compat.h"
 #include "tlk_menu_imgui.h"
 #include "tlk_touch.h"
@@ -233,10 +244,18 @@ static uint32_t TapeFrame(long frame) {
 /* Live sessions record the pad word fed to each emulated frame (u16 LE, from
  * power-on) so a bug seen while playing can be replayed with --input-raw. */
 static FILE *s_rec;
+static long s_rec_from;   /* the frame its first word is for */
 static void RecStop(const char *why) {
     if (!s_rec) return;
     fclose(s_rec); s_rec = NULL;
     fprintf(stderr, "input recording stopped: %s\n", why);
+}
+/* After a rewind to `frame`: drop the words for the frames that no longer happened. */
+static void RecCut(long frame) {
+    if (!s_rec) return;
+    long at = (frame - s_rec_from) * 2;
+    if (fflush(s_rec) != 0 || at < 0 || TruncateFile(s_rec, at) != 0 || fseek(s_rec, at, SEEK_SET) != 0)
+        RecStop("cannot cut it back to the rewound frame");
 }
 static uint16_t TapePolled(void) {
     if (!s_tape || s_poll_idx >= s_tape_frames) return 0;
@@ -340,6 +359,9 @@ static int s_autosave_seconds = 60;
 #else
 static int s_autosave_seconds;
 #endif
+/* Rewind keeps a state every kRewindEvery frames for the last s_rewind_seconds of play. */
+enum { kRewindEvery = 6 };
+static int s_rewind_seconds = 60;
 static int s_practice;   /* speedrun = practice: level timer, lag, inputs, best times, restart */
 /* How the open menu covers the game, in percent: dimming of the picture
  * behind it, and how solid its panel is (see recomp_runtime_ui_set_backdrop). */
@@ -361,7 +383,7 @@ static char *Trim(char *s) {
  * widescreen (off 16:9 21:9 adaptive), widescreen_hud (edges or in place),
  * widescreen_enemies (as the game or out of view), turbo_speed (2-16),
  * scanlines (0-100), speedrun (off or practice), menu_dim and menu_opacity
- * (0-100), autosave_seconds (0 off), and one per binding
+ * (0-100), autosave_seconds (0 off), rewind_seconds (0 off, up to 300), and one per binding
  * (b y select start up down left right a x l r turbo) holding an SDL key name such
  * as "Z", "Return", "Right Shift", "Up". */
 static void LoadConfig(const char *path) {
@@ -424,6 +446,7 @@ static void LoadConfig(const char *path) {
         else if (!strcmp(k, "touch_opacity")) s_touch_opacity = SDL_clamp(atoi(v), 10, 100);
         else if (!strcmp(k, "touch_haptics")) s_touch_haptics = atoi(v) != 0;
         else if (!strcmp(k, "autosave_seconds")) s_autosave_seconds = SDL_max(atoi(v), 0);
+        else if (!strcmp(k, "rewind_seconds")) s_rewind_seconds = SDL_clamp(atoi(v), 0, 300);
         else if (!strncmp(k, "pad_", 4)) {
             for (int i = 0; i < kBindings; i++)
                 if (!strcmp(k + 4, kButtonNames[i])) {
@@ -476,6 +499,7 @@ static int SaveConfig(void) {
             kTouchChoices[s_touch_mode], s_touch_size, s_touch_opacity, s_touch_haptics);
     fprintf(f, "; tlk_autosave.state: every N seconds of play, and on leaving the app or quitting (0 = off)\n"
                "autosave_seconds = %d\n", s_autosave_seconds);
+    fprintf(f, "; rewind: seconds of play kept to go back to (0 = off, at most 300)\nrewind_seconds = %d\n", s_rewind_seconds);
     fprintf(f, "; keys use SDL key names\n");
     for (int i = 0; i < kBindings; i++) fprintf(f, "%s = %s\n", kButtonNames[i], SDL_GetKeyName(s_keys[i]));
     fprintf(f, "; gamepad buttons use SDL names (a = south, b = east, x = west, y = north,\n"
@@ -1307,6 +1331,62 @@ static void ComposeWide(uint8_t *dst, int pitch, int w) {
     }
 }
 
+/* ── Rewind's filmstrip ─────────────────────────────────────────────────── */
+static TlkRewind *s_rewind;   /* NULL: rewind is off */
+static int s_rw_open, s_rw_sel;
+
+#ifdef __ANDROID__
+#define REWIND_HINT_STEP "D-pad 0.1 s   L/R 1 s"
+#define REWIND_HINT_GO "A play from here   B back"
+#else
+#define REWIND_HINT_STEP "Left/Right 0.1 s   Up/Down 1 s"
+#define REWIND_HINT_GO "Enter/A play   Esc/B back"
+#endif
+
+static uint32_t FromRgb565(uint16_t c) {
+    uint32_t r = c >> 11 & 31, g = c >> 5 & 63, b = c & 31;
+    return (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+}
+
+static void DrawThumb(const uint16_t *t, int x0, int y0, int w, int h) {
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            s_screen[(y0 + y) * kWidth + x0 + x] =
+                FromRgb565(t[(y * TLK_REWIND_THUMB_H / h) * TLK_REWIND_THUMB_W + x * TLK_REWIND_THUMB_W / w]);
+}
+
+static void DrawBox(int x0, int y0, int w, int h, uint32_t c) {
+    for (int x = x0; x < x0 + w; x++) s_screen[y0 * kWidth + x] = s_screen[(y0 + h - 1) * kWidth + x] = c;
+    for (int y = y0; y < y0 + h; y++) s_screen[y * kWidth + x0] = s_screen[y * kWidth + x0 + w - 1] = c;
+}
+
+/* The selected moment fills the picture. Below it, the two before and the two after; older is to the left. */
+static void DrawRewind(void) {
+    enum { kThumbW = 48, kThumbH = 42, kGap = 3, kStripY = kHeight - kThumbH - 5 };
+    DrawThumb(tlk_rewind_thumb(s_rewind, s_rw_sel), 0, 0, kWidth, kHeight);
+    Panel(0, kStripY - 3, kWidth, kThumbH + 6);
+    const int x0 = (kWidth - 5 * kThumbW - 4 * kGap) / 2;
+    for (int i = 0; i < 5; i++) {
+        const int back = s_rw_sel + 2 - i, x = x0 + i * (kThumbW + kGap);
+        const uint16_t *t = tlk_rewind_thumb(s_rewind, back);
+        if (!t) continue;
+        DrawThumb(t, x, kStripY, kThumbW, kThumbH);
+        if (back == s_rw_sel) {
+            DrawBox(x - 2, kStripY - 2, kThumbW + 4, kThumbH + 4, 0xFFCF5C);
+            DrawBox(x - 1, kStripY - 1, kThumbW + 2, kThumbH + 2, 0xFFCF5C);
+        }
+    }
+    char t[32];
+    const double back_s = (double)(tlk_rewind_frame(s_rewind, 0) - tlk_rewind_frame(s_rewind, s_rw_sel)) / NTSC_FPS;
+    snprintf(t, sizeof t, s_rw_sel ? "Rewind  -%.1f s" : "Rewind  now", back_s);
+    Panel(4, 4, kWidth - 8, 40);
+    Ink(255, 207, 92);
+    DrawText(10, 8, t);
+    Ink(255, 255, 255);
+    DrawText(10, 20, REWIND_HINT_STEP);
+    DrawText(10, 32, REWIND_HINT_GO);
+}
+
 static void DrawTouchPad(int dw, int dh);
 
 /* Shows s_pixels plus the overlay (menu when open, toast, turbo tag) and the touch pad. */
@@ -1314,9 +1394,10 @@ static void Present(void) {
     if (s_rom_prompt) DrawRomPrompt();   /* before the game starts: no PPU picture, WRAM or overlays yet */
     else {
         memcpy(s_screen, s_pixels, sizeof s_screen);
-        if (s_practice && !s_menu_open) DrawPractice();
-        DrawToast();
-        if (TurboHeld() && !s_menu_open) {
+        if (s_rw_open) DrawRewind();
+        if (s_practice && !s_menu_open && !s_rw_open) DrawPractice();
+        if (!s_rw_open) DrawToast();
+        if (TurboHeld() && !s_menu_open && !s_rw_open) {
             char t[8];
             snprintf(t, sizeof t, ">>%dx", s_turbo_speed);
             Panel(kWidth - 48, 4, 44, 16);
@@ -1326,7 +1407,7 @@ static void Present(void) {
         /* Without ImGui the same menu is drawn into the 256x224 picture. */
         if (s_menu_open && !s_menu_imgui) recomp_runtime_ui_render_argb8888(s_ui, s_screen, kWidth, kHeight, kWidth * 4);
     }
-    const int sc = s_hd && !s_rom_prompt && !PresetOn() ? s_hd_mode7 : 1, ww = s_rom_prompt ? 0 : WideWidth();
+    const int sc = s_hd && !s_rom_prompt && !s_rw_open && !PresetOn() ? s_hd_mode7 : 1, ww = s_rom_prompt || s_rw_open ? 0 : WideWidth();
     const int tw = ww ? ww : kWidth * sc, th = ww ? kHeight : kHeight * sc;
 #ifndef __ANDROID__
     if (s_gl_on) {
@@ -1563,6 +1644,10 @@ static void TouchReset(void) {
 
 static void OpenMenu(void);
 static void CloseMenu(void);
+static int RewindOn(void);
+static int RewindOpen(void);
+static void RewindClose(void);
+static void TouchRewindInput(uint16_t before, uint16_t now);
 
 /* While the menu is open the touch pad drives it, one input per press. */
 static void TouchMenuInput(uint16_t before, uint16_t now) {
@@ -1618,7 +1703,8 @@ static void HandleFinger(const SDL_TouchFingerEvent *te) {
         s_fingers[i].f.y = y;
     } else if (te->type == SDL_EVENT_FINGER_DOWN) {
         if (TouchShown() && tlk_touch_on_menu(&l, x, y)) {
-            if (s_menu_open) CloseMenu();
+            if (s_rw_open) RewindClose();
+            else if (s_menu_open) CloseMenu();
             else OpenMenu();
             return;
         }
@@ -1629,6 +1715,7 @@ static void HandleFinger(const SDL_TouchFingerEvent *te) {
     }
     uint16_t now = TouchPadState();
     if (s_menu_open) TouchMenuInput(before, now);
+    else if (s_rw_open) TouchRewindInput(before, now);
     else if (s_touch_haptics && !s_touch_hold && (now & (uint16_t)~before)) HapticTick();
 }
 
@@ -1728,7 +1815,7 @@ static void DrawTouchPad(int dw, int dh) {
 enum { kSlots = 4 };
 enum {
     R_SAVE0, R_LOAD0 = R_SAVE0 + kSlots,
-    R_SCALE = R_LOAD0 + kSlots, R_FULLSCREEN, R_VSYNC, R_ASPECT, R_DIM, R_OPACITY,
+    R_REWIND = R_LOAD0 + kSlots, R_SCALE, R_FULLSCREEN, R_VSYNC, R_ASPECT, R_DIM, R_OPACITY,
     R_SHADER, R_SCANLINES, R_HD_MODE7, R_WIDE, R_WIDE_HUD, R_WIDE_SPAWN, R_SMOOTH, R_INTEGER,
     R_AUDIO, R_VOLUME,
     R_TOUCH, R_TOUCH_SIZE, R_TOUCH_OPACITY, R_TOUCH_HAPTICS,
@@ -1763,12 +1850,14 @@ static char s_start_label[48];
 #ifdef __ANDROID__
 #define SAVE_KEYS NULL
 #define LOAD_KEYS NULL
+#define REWIND_DESC "Go back to a moment of recent play."
 #define TOUCH_AUTO "Auto: shown while no gamepad is connected."
 #define SCANLINES_DESC "Gaps between lines, percent; 0 is off. Off while a shader is on."
 #define SHADER_DESC "Picture filters. PVM looks like a Sony Trinitron monitor."
 #else
 #define SAVE_KEYS "Also F1-F4."
 #define LOAD_KEYS "Also F5-F8."
+#define REWIND_DESC "Go back to a moment of recent play. Also Backspace."
 #define TOUCH_AUTO "Auto: shown on a touchscreen while no gamepad is connected. Needs opengl = 0 in the ini."
 #define SCANLINES_DESC "Dark gaps between lines, percent; 0 is off. Needs opengl = 0 and no shader."
 #define SHADER_DESC "Presets in assets/shaders; parameters are shader_param lines in the ini."
@@ -1780,6 +1869,7 @@ static char s_start_label[48];
 static RecompRuntimeUiItem s_rows[R_COUNT] = {
     [R_SAVE0 + 0] = SAVE_ROW(0), [R_SAVE0 + 1] = SAVE_ROW(1), [R_SAVE0 + 2] = SAVE_ROW(2), [R_SAVE0 + 3] = SAVE_ROW(3),
     [R_LOAD0 + 0] = LOAD_ROW(0), [R_LOAD0 + 1] = LOAD_ROW(1), [R_LOAD0 + 2] = LOAD_ROW(2), [R_LOAD0 + 3] = LOAD_ROW(3),
+    [R_REWIND] = MENU_ROW("tlk.rewind", "Save states", "Rewind", REWIND_DESC, ACTION, 0, 0, 0, NULL, 0),
     [R_SCALE] = MENU_ROW(RECOMP_RUNTIME_UI_KEY_WINDOW_SCALE, "Display", "Window scale",
                          "Window height, times 224 pixels.", INT, 1, 8, 1, NULL, 0),
     [R_FULLSCREEN] = MENU_ROW("tlk.fullscreen", "Display", "Fullscreen",
@@ -1966,6 +2056,7 @@ static int MenuEnabled(void *ctx, const RecompRuntimeUiItem *item) {
     case R_HD_MODE7: return !PresetOn();
     case R_ABOUT: return s_menu_imgui;
     case R_LOAD0: case R_LOAD0 + 1: case R_LOAD0 + 2: case R_LOAD0 + 3: return s_slot_loadable[item - s_rows - R_LOAD0];
+    case R_REWIND: return RewindOn() && tlk_rewind_count(s_rewind) > 0;
     default: return 1;
     }
 }
@@ -2018,6 +2109,10 @@ static int MenuRun(void *ctx, const RecompRuntimeUiItem *item) {
         return 1;
     }
     switch (r) {
+    case R_REWIND:
+        CloseMenu();
+        RewindOpen();
+        return 1;
     case R_START: PrStartLevel(s_sel_level); return 1;
     case R_ABOUT: s_about = 1; return 0;
     case R_RESET:
@@ -2169,9 +2264,127 @@ static int LoadStateLive(const char *path) {
     TlkWideReset();
     if (input_path && !s_polled) frame = (long)hf;
     RecStop("a savestate was loaded (the recording replays only up to here)");
+    if (s_rewind) tlk_rewind_clear(s_rewind);
     audio_acc = 0;
     if (astream) SDL_ClearAudioStream(astream);
     return 1;
+}
+
+/* ── Rewind ─────────────────────────────────────────────────────────────── */
+static uint8_t *s_rw_buf;   /* one state, captured or restored */
+static size_t s_rw_cap;
+static uint64_t s_rw_ns, s_rw_captures;   /* for TLK_REWIND_STATS */
+
+/* A polled tape's read position isn't in a state, so a rewind would desync it. */
+static int RewindOn(void) { return s_rewind && !s_polled && s_macro_i >= s_macro_n; }
+
+static void RewindCapture(void) {
+    const uint64_t t0 = SDL_GetTicksNS();
+    const size_t n = tlk_state_save_mem(s_rw_buf, s_rw_cap, (uint32_t)frame);
+    if (n && !tlk_rewind_push(s_rewind, s_rw_buf, n, frame, s_pixels))
+        fprintf(stderr, "rewind: out of memory, older history dropped\n");
+    s_rw_ns += SDL_GetTicksNS() - t0;
+    s_rw_captures++;
+}
+
+/* Opens the filmstrip on the present, which it captures first. 0 when there is nothing to go back to. */
+static int RewindOpen(void) {
+    if (!RewindOn()) { Toast("Rewind is off"); return 0; }
+    if (!tlk_rewind_count(s_rewind) || tlk_rewind_frame(s_rewind, 0) != frame) RewindCapture();
+    if (tlk_rewind_count(s_rewind) < 2) { Toast("Nothing to rewind to yet"); return 0; }
+    s_rw_open = 1;
+    s_rw_sel = 0;
+    s_kbd_pad = 0;
+    s_turbo_held = 0;
+    return 1;
+}
+
+static void RewindStep(int older) { s_rw_sel = SDL_clamp(s_rw_sel + older, 0, tlk_rewind_count(s_rewind) - 1); }
+
+static void RewindClose(void) {
+    s_rw_open = 0;
+    s_pad_hold = 1;
+    s_touch_hold = s_finger_n > 0;
+}
+
+/* Restores the entry `back` from the present and plays on from it. */
+static int RewindTo(int back) {
+    uint32_t hf = 0;
+    const size_t n = tlk_rewind_state(s_rewind, back, s_rw_buf, s_rw_cap);
+    if (!n || !tlk_state_load_mem(s_rw_buf, n, &hf)) {
+        tlk_rewind_clear(s_rewind);
+        return 0;
+    }
+    tlk_rewind_drop_newer(s_rewind, back);
+    frame = (long)hf;
+    AutosaveRestart();
+    TlkWideReset();
+    RecCut(frame);
+    if (s_practice) PrAfterLoad(0);
+    audio_acc = 0;
+    if (astream) SDL_ClearAudioStream(astream);
+    return 1;
+}
+
+static void RewindCommit(void) {
+    if (s_rw_sel > 0) {
+        char msg[48];
+        const double back_s = (double)(tlk_rewind_frame(s_rewind, 0) - tlk_rewind_frame(s_rewind, s_rw_sel)) / NTSC_FPS;
+        if (RewindTo(s_rw_sel)) snprintf(msg, sizeof msg, "Rewound %.1f s", back_s);
+        else snprintf(msg, sizeof msg, "Rewind failed");
+        Toast(msg);
+    }
+    RewindClose();
+}
+
+typedef enum { RW_OLDER, RW_NEWER, RW_OLDER_1S, RW_NEWER_1S, RW_PLAY, RW_BACK } RewindInput;
+
+static void RewindHandle(RewindInput in) {
+    enum { kPerSecond = 10 };   /* entries a second at one per kRewindEvery frames */
+    switch (in) {
+    case RW_OLDER: RewindStep(1); break;
+    case RW_NEWER: RewindStep(-1); break;
+    case RW_OLDER_1S: RewindStep(kPerSecond); break;
+    case RW_NEWER_1S: RewindStep(-kPerSecond); break;
+    case RW_PLAY: RewindCommit(); break;
+    case RW_BACK: RewindClose(); break;
+    }
+}
+
+static void RewindKey(SDL_Keycode k) {
+    if (k == SDLK_LEFT) RewindHandle(RW_OLDER);
+    else if (k == SDLK_RIGHT) RewindHandle(RW_NEWER);
+    else if (k == SDLK_DOWN || k == SDLK_PAGEDOWN) RewindHandle(RW_OLDER_1S);
+    else if (k == SDLK_UP || k == SDLK_PAGEUP) RewindHandle(RW_NEWER_1S);
+    else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) RewindHandle(RW_PLAY);
+    else if (k == SDLK_ESCAPE || k == SDLK_BACKSPACE || k == SDLK_AC_BACK || k == SDLK_TAB) RewindHandle(RW_BACK);
+}
+
+static void RewindPadButton(SDL_GamepadButton b) {
+    switch (b) {
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT: RewindHandle(RW_OLDER); break;
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: RewindHandle(RW_NEWER); break;
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+    case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: RewindHandle(RW_OLDER_1S); break;
+    case SDL_GAMEPAD_BUTTON_DPAD_UP:
+    case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: RewindHandle(RW_NEWER_1S); break;
+    case SDL_GAMEPAD_BUTTON_SOUTH:
+    case SDL_GAMEPAD_BUTTON_START: RewindHandle(RW_PLAY); break;
+    case SDL_GAMEPAD_BUTTON_EAST:
+    case SDL_GAMEPAD_BUTTON_GUIDE: RewindHandle(RW_BACK); break;
+    default: break;
+    }
+}
+
+/* The touch pad, one input per press. */
+static void TouchRewindInput(uint16_t before, uint16_t now) {
+    static const struct { uint16_t bit; RewindInput in; } kMap[] = {
+        { TLK_PAD_LEFT, RW_OLDER }, { TLK_PAD_RIGHT, RW_NEWER }, { TLK_PAD_DOWN, RW_OLDER_1S },
+        { TLK_PAD_UP, RW_NEWER_1S }, { TLK_PAD_L, RW_OLDER_1S }, { TLK_PAD_R, RW_NEWER_1S },
+        { TLK_PAD_A, RW_PLAY }, { TLK_PAD_START, RW_PLAY }, { TLK_PAD_B, RW_BACK } };
+    const uint16_t pressed = now & (uint16_t)~before;
+    for (size_t i = 0; i < SDL_arraysize(kMap) && s_rw_open; i++)
+        if (pressed & kMap[i].bit) RewindHandle(kMap[i].in);
 }
 
 /* F1-F8 and the Save states rows. `msg` gets what happened, short enough for a toast. */
@@ -2197,6 +2410,10 @@ static int LoadSlot(int slot, char *msg, size_t n) {
 static void HandleKey(const SDL_KeyboardEvent *ke) {
     int down = ke->down;
     SDL_Keycode k = ke->key;
+    if (s_rw_open) {   /* held keys repeat, to scrub */
+        if (down) RewindKey(k);
+        return;
+    }
     if (s_menu_open) {
         if (!down) return;
         if (s_key_wait) {          /* rebinding: next key wins, Esc cancels */
@@ -2222,6 +2439,7 @@ static void HandleKey(const SDL_KeyboardEvent *ke) {
     }
     if (down && !ke->repeat) {
         if (k == SDLK_ESCAPE || k == SDLK_TAB || k == SDLK_AC_BACK) { OpenMenu(); return; }
+        if (k == SDLK_BACKSPACE) { RewindOpen(); return; }
         if (k == SDLK_F11 || (k == SDLK_RETURN && (ke->mod & SDL_KMOD_ALT))) {
             s_fullscreen = !s_fullscreen;
             SDL_SetWindowFullscreen(win, s_fullscreen);
@@ -2258,6 +2476,10 @@ static void HandleKey(const SDL_KeyboardEvent *ke) {
 static void HandlePadButton(const SDL_GamepadButtonEvent *ge) {
     if (!ge->down) return;
     SDL_GamepadButton b = (SDL_GamepadButton)ge->button;
+    if (s_rw_open) {
+        RewindPadButton(b);
+        return;
+    }
     if (!s_menu_open) {
         int chord = (b == SDL_GAMEPAD_BUTTON_START && s_pad && SDL_GetGamepadButton(s_pad, SDL_GAMEPAD_BUTTON_BACK)) ||
                     (b == SDL_GAMEPAD_BUTTON_BACK && s_pad && SDL_GetGamepadButton(s_pad, SDL_GAMEPAD_BUTTON_START));
@@ -2727,6 +2949,48 @@ static int RemapSelfTest(void) {
         StPump();
         StCheck(s_pad == NULL, "unplug closes it");
     }
+    /* Rewind's inputs, over a ring of made-up states: nothing is running, so only opening, stepping and leaving. */
+    if (s_menu_open) CloseMenu();
+    s_rewind = tlk_rewind_new(8);
+    uint8_t fake[64] = { 0 };
+    for (int i = 0; i < 8; i++) {
+        fake[0] = (uint8_t)i;
+        tlk_rewind_push(s_rewind, fake, sizeof fake, i * kRewindEvery, s_pixels);
+    }
+    frame = 7 * kRewindEvery;   /* the newest entry is the present, so opening captures nothing */
+    StTap(SDLK_BACKSPACE);
+    StCheck(s_rw_open && s_rw_sel == 0, "Backspace opens the filmstrip on the present");
+    StTap(SDLK_LEFT);
+    StTap(SDLK_LEFT);
+    StTap(SDLK_RIGHT);
+    StCheck(s_rw_sel == 1, "Left steps back, Right forward");
+    StTap(SDLK_DOWN);
+    StCheck(s_rw_sel == 7, "Down goes back a second, stopping at the oldest");
+    StTap(SDLK_UP);
+    StCheck(s_rw_sel == 0, "Up comes forward a second, stopping at the present");
+    StPadEvent(SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+    StCheck(s_rw_sel == 1, "pad d-pad left steps back");
+    StTap(SDLK_Z);
+    StCheck(s_rw_open && s_kbd_pad == 0, "a game key does nothing to the filmstrip or the game");
+    StTap(SDLK_ESCAPE);
+    StCheck(!s_rw_open && tlk_rewind_count(s_rewind) == 8 && frame == 7 * kRewindEvery,
+            "Esc leaves the ring and the frame as they were");
+    StTap(SDLK_TAB);
+    StCheck(MenuEnabled(NULL, &s_rows[R_REWIND]), "the Rewind row is on with history to go back to");
+    MenuRun(NULL, &s_rows[R_REWIND]);
+    StCheck(!s_menu_open && s_rw_open, "the Rewind row closes the menu and opens the filmstrip");
+    TouchRewindInput(0, TLK_PAD_LEFT);
+    StCheck(s_rw_sel == 1, "touch d-pad left steps back");
+    TouchRewindInput(0, TLK_PAD_B);
+    StCheck(!s_rw_open, "touch B leaves");
+    s_polled = 1;
+    StTap(SDLK_BACKSPACE);
+    StCheck(!s_rw_open && !MenuEnabled(NULL, &s_rows[R_REWIND]), "rewind is off while a polled tape plays");
+    s_polled = 0;
+    tlk_rewind_free(s_rewind);
+    s_rewind = NULL;
+    frame = 0;
+
     ResetBindings();
     printf("remap_selftest: %s (%d failed)\n", s_st_fail ? "FAIL" : "PASS", s_st_fail);
     return s_st_fail ? 1 : 0;
@@ -2752,6 +3016,7 @@ static void Usage(void) {
         "               [--no-audio] [--wav path [--wav-seconds S]]\n"
         "               [--save-at N state] [--load state] [--load-at N state] [--autosave state] [--device name] [--build-id]\n"
         "               [--menu-at N [--menu-page saves|controls|level|about]] [--selftest-remap]\n"
+        "               [--rewind-at F:K[,F:K...]] [--rewind-view F:K]\n"
         "               [--speedrun off|practice] [--practice-level N [--invul N]] [--dump-window path]\n"
         "               [--list-drivers]\n"
         "Without --rom (or rom= in the ini) the .sfc/.smc files next to the binary and in the\n"
@@ -2948,6 +3213,10 @@ int main(int argc, char **argv) {
     double wav_seconds = 10.0;
 
     int selftest = 0, menu_page = -1;
+    /* --rewind-at F:K,... rewinds K entries at frame F; --rewind-view F:K opens the filmstrip there instead. */
+    enum { kMaxCliRewinds = 16 };
+    struct { long at; int back, view, done; } cli_rw[kMaxCliRewinds];
+    int cli_rw_n = 0, rw_shown = 0;
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--build-id")) {
             printf("%s %s\n", TLK_BUILD_ID, TLK_BUILD_VERSION);
@@ -3019,6 +3288,22 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--practice-level") && v) { practice_level = atoi(v); i++; }
         else if (!strcmp(a, "--invul") && v) { s_sel_invul = atoi(v); if (s_sel_invul < 0 || s_sel_invul > 2) s_sel_invul = 0; i++; }
         else if (!strcmp(a, "--dump-window") && v) { dump_window = v; i++; }
+        else if ((!strcmp(a, "--rewind-at") || !strcmp(a, "--rewind-view")) && v) {
+            for (const char *q = v; *q && cli_rw_n < kMaxCliRewinds;) {
+                char *end;
+                long at = strtol(q, &end, 10);
+                if (*end != ':') { Usage(); return 2; }
+                int back = (int)strtol(end + 1, &end, 10);
+                cli_rw[cli_rw_n].at = at;
+                cli_rw[cli_rw_n].back = back;
+                cli_rw[cli_rw_n].view = !strcmp(a, "--rewind-view");
+                cli_rw[cli_rw_n].done = 0;
+                cli_rw_n++;
+                q = *end == ',' ? end + 1 : end;
+                if (*end && *end != ',') { Usage(); return 2; }
+            }
+            i++;
+        }
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { Usage(); return 0; }
         else { Usage(); return 2; }
     }
@@ -3119,6 +3404,12 @@ int main(int argc, char **argv) {
         pr.hook = 1;
     }
     s_snes_ready = 1;
+    if (s_rewind_seconds > 0 && !s_polled) {
+        s_rw_cap = tlk_state_bound();
+        s_rw_buf = (uint8_t *)malloc(s_rw_cap);
+        s_rewind = s_rw_buf ? tlk_rewind_new((int)(s_rewind_seconds * NTSC_FPS + 0.5) / kRewindEvery) : NULL;
+        if (!s_rewind) fprintf(stderr, "rewind: out of memory, off\n");
+    }
 
     frame = 0;
     if (!s_autosave_path[0] && interactive && s_autosave_seconds > 0)
@@ -3150,6 +3441,7 @@ int main(int argc, char **argv) {
         else if (sl) snprintf(rec, sizeof rec, "%.*s/last_session.rec", (int)(sl - s_cfg_path), s_cfg_path);
         else snprintf(rec, sizeof rec, "last_session.rec");
         s_rec = fopen(rec, "wb");
+        s_rec_from = frame;
         if (s_rec) fprintf(stderr, "recording input to %s (replay: --input-raw %s)\n", rec, rec);
     }
 
@@ -3179,9 +3471,9 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        if (s_menu_open) {   /* paused: keep presenting the last frame plus the overlay */
+        if (s_menu_open || s_rw_open) {   /* paused: keep presenting the last frame plus the overlay */
             Present();
-            if (dump_window && menu_shown) { DumpWindow(dump_window); running = 0; }   /* --menu-at screenshots */
+            if (dump_window && (menu_shown || rw_shown)) { DumpWindow(dump_window); running = 0; }   /* screenshots */
             SDL_Delay(16);
             deadline = SDL_GetTicksNS();
             continue;
@@ -3203,6 +3495,7 @@ int main(int argc, char **argv) {
         frame++;
         if (s_practice) PracticeFrame((uint16_t)pad);
         AutosaveTick();
+        if (RewindOn() && frame % kRewindEvery == 0) RewindCapture();
         s_polls_frame = 0;
         if (g_fail) { fprintf(stderr, "runtime failure (g_fail) at frame %ld\n", frame); break; }
         if (save_path && frame == save_at) {
@@ -3214,11 +3507,23 @@ int main(int argc, char **argv) {
             if (!StateFromThisBuild(load_at_path) || !tlk_state_load(load_at_path, &hf)) { fprintf(stderr, "cannot load state %s\n", load_at_path); return 8; }
             TlkWideReset();
             AutosaveRestart();
+            if (s_rewind) tlk_rewind_clear(s_rewind);
             printf("loaded_state=%s at_frame=%ld -> %u\n", load_at_path, frame, hf);
             frame = (long)hf;
             if (s_practice) PrAfterLoad(0);
             load_at_path = NULL;   /* once */
             Toast("Loaded state");
+        }
+        for (int i = 0; i < cli_rw_n; i++) {
+            if (cli_rw[i].done || frame != cli_rw[i].at) continue;
+            cli_rw[i].done = 1;
+            const long from = frame;
+            if (!RewindOpen()) { printf("rewind_refused at_frame=%ld\n", from); break; }
+            s_rw_sel = SDL_min(cli_rw[i].back, tlk_rewind_count(s_rewind) - 1);
+            if (cli_rw[i].view) { rw_shown = 1; break; }
+            RewindCommit();
+            printf("rewound at_frame=%ld -> %ld\n", from, frame);
+            break;
         }
         if (practice_level >= 0) { PrStartLevel(practice_level % 14); practice_level = -1; }
         if (menu_at >= 0 && frame == menu_at) {
@@ -3301,6 +3606,10 @@ int main(int argc, char **argv) {
     printf("frames=%ld wall_s=%.3f fps=%.4f audio_underruns=%lu late_resyncs=%lu\n",
            frame, wall, wall > 0 ? (frame - frame_start) / wall : 0, underruns, late_resyncs);
     if (s_polled) printf("tape_words_used=%zu/%zu\n", s_poll_idx, s_tape_frames);
+    if (s_rewind && getenv("TLK_REWIND_STATS"))
+        printf("rewind_captures=%llu avg_us=%.1f entries=%d bytes=%zu\n", (unsigned long long)s_rw_captures,
+               s_rw_captures ? (double)s_rw_ns / (double)s_rw_captures / 1000.0 : 0.0, tlk_rewind_count(s_rewind),
+               tlk_rewind_bytes(s_rewind));
     printf("frame_sha256="); PrintHash(s_pixels, sizeof s_pixels);
     printf("\nwram_sha256="); PrintHash(g_ram, 0x20000); printf("\n");
     int rc = g_fail ? 6 : 0;
@@ -3324,6 +3633,8 @@ int main(int argc, char **argv) {
     if (ren) SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();
+    tlk_rewind_free(s_rewind);
+    free(s_rw_buf);
     free(rom);
     free(s_tape);
     return rc;
