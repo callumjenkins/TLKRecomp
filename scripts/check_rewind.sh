@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Rewinds a run at several frames and plays on with the same per-frame input. It must end on the same frame and
-# WRAM as a run that never rewound, and its input recording must replay to them too. Also checks that keeping the
-# ring changes nothing on its own, and that a state load empties it.
+# WRAM as a run that never rewound, and its input recording must replay to them too. Also checks where each rewind
+# lands, that keeping the ring changes nothing on its own, that a state load empties it, that rewind_seconds = 0
+# turns it off, and that a damaged state doesn't load.
 #
 # usage: scripts/check_rewind.sh [-b tlk_sdl] [-r ROM] [END]
 set -euo pipefail
@@ -23,7 +24,7 @@ trap 'rm -rf "$work"' EXIT
 printf 'rewind_seconds = 0\n' > "$work/off.ini"
 printf 'rewind_seconds = 60\n' > "$work/on.ini"
 
-# Host pad words, one per frame: Start through the title and menus, then running right with jumps and roars.
+# Host pad words, one per frame: Start through the title and menus, then mostly Right, with B and Y presses.
 python3 - "$work/play.tape" "$end" <<'EOF'
 import random, struct, sys
 B, Y, START, RIGHT, LEFT = 1 << 0, 1 << 1, 1 << 3, 1 << 7, 1 << 6
@@ -50,14 +51,15 @@ straight=$(run off --input-raw "$work/play.tape" --hash-at $((end - 60)))
 want=$(hashes <<<"$straight")
 early=$(sed -n 's/^frame=[0-9]* \(frame_sha256=[0-9a-f]*\).*/\1/p' <<<"$straight")
 [ -n "$early" ] && ! grep -q "$early" <<<"$want" && echo "MATCH    the picture changes over the last second" \
-    || { echo "MISMATCH the picture at $((end - 60)) is the last one, so a match would prove nothing"; fail=1; }
+    || { echo "MISMATCH the picture at $((end - 60)) is the same as the last one, so a match would prove nothing"; fail=1; }
 
 check "keeping the ring changes nothing" "$(run on --input-raw "$work/play.tape" | hashes)" "$want"
 
-out=$(run on --input-raw "$work/play.tape" --record "$work/kept.rec" --rewind-at 1500:50,2500:100,3200:7)
-grep '^rewound' <<<"$out" | sed 's/^/         /'
-[ "$(grep -c '^rewound' <<<"$out")" = 3 ] || { echo "MISMATCH want 3 rewinds"; fail=1; }
-check "rewound three times, same input" "$(hashes <<<"$out")" "$want"
+# Entry k is k captures back from the present. 1560:70 reaches past the rewind at 1500, into play from before it.
+out=$(run on --input-raw "$work/play.tape" --record "$work/kept.rec" --rewind-at 1500:50,1560:70,2500:100,3200:7)
+check "each rewind lands where it should" "$(sed -n 's/^rewound //p' <<<"$out" | tr '\n' ' ')" \
+    "at_frame=1500 -> 1200 at_frame=1560 -> 1140 at_frame=2500 -> 1902 at_frame=3200 -> 3162 "
+check "rewound four times, same input" "$(hashes <<<"$out")" "$want"
 check "the recording is the kept timeline" "$(cmp -s "$work/kept.rec" <(head -c $((end * 2)) "$work/play.tape") && echo same)" "same"
 check "the recording replays" "$(run off --input-raw "$work/kept.rec" | hashes)" "$want"
 
@@ -65,5 +67,36 @@ check "the recording replays" "$(run off --input-raw "$work/kept.rec" | hashes)"
 got=$(run on --input-raw "$work/play.tape" --save-at 600 "$work/s.state" --load-at 900 "$work/s.state" \
     --rewind-at 1203:200 | sed -n 's/^rewound //p')
 check "a state load empties the ring" "$got" "at_frame=1203 -> 606"
+
+check "rewind_seconds = 0 turns it off" \
+    "$(run off --input-raw "$work/play.tape" --rewind-at 1500:50 | sed -n 's/^rewind_refused //p')" "at_frame=1500"
+
+# A state with no sidecar skips the build check, so its header is what refuses it. A run told to load it stops with 8.
+run on --frames 700 --save-at 600 "$work/good.state" >/dev/null
+rm "$work/good.json"
+python3 - "$work" <<'EOF'
+import struct, sys
+w = sys.argv[1]
+good = open(f"{w}/good.state", "rb").read()
+bad = {
+    "magic": b"TLKSTAT2" + good[8:],
+    "version": good[:8] + struct.pack("<I", 2) + good[12:],
+    "empty-blob": good[:24] + struct.pack("<Q", 0) + good[32:],
+    "cut-short": good[:-1000],
+    "short-header": good[:31],
+    "blob-past-the-end": good[:24] + struct.pack("<Q", len(good)) + good[32:],
+}
+for name, data in bad.items():
+    open(f"{w}/bad-{name}.state", "wb").write(data)
+EOF
+for f in "$work"/bad-*.state; do
+    rc=0
+    run on --frames 610 --load "$f" >/dev/null || rc=$?
+    name=${f##*/bad-}
+    check "refused: ${name%.state}" "$rc" 8
+done
+rc=0
+run on --frames 610 --load "$work/good.state" >/dev/null || rc=$?
+check "the state they were made from loads" "$rc" 0
 
 [ $fail = 0 ] && echo "REWIND MATCH" || { echo "REWIND MISMATCH"; exit 1; }
