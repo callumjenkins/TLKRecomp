@@ -359,7 +359,6 @@ static int s_autosave_seconds = 60;
 #else
 static int s_autosave_seconds;
 #endif
-/* Rewind keeps a state every kRewindEvery frames for the last s_rewind_seconds of play. */
 enum { kRewindEvery = 6 };
 static int s_rewind_seconds = 60;
 static int s_practice;   /* speedrun = practice: level timer, lag, inputs, best times, restart */
@@ -1107,7 +1106,7 @@ static void BuildLevelMacro(int level, int invul) {
 }
 
 static void PrBootPath(char *out, size_t n) { SidePath("tlk_practice_boot.state", out, n); }
-static int LoadStateLive(const char *path);
+static int LoadStateLive(const char *path, uint32_t *saved_frame);
 static void SlotLabels(void);
 static int SaveSlot(int slot, char *msg, size_t n);
 static int LoadSlot(int slot, char *msg, size_t n);
@@ -1117,7 +1116,7 @@ static void StartLabel(void);
 static void PrStartLevel(int level) {
     char path[1100], msg[64];
     PrBootPath(path, sizeof path);
-    if (LoadStateLive(path) <= 0) { Toast("Level select: no power-on state"); return; }
+    if (LoadStateLive(path, NULL) <= 0) { Toast("Level select: no power-on state"); return; }
     BuildLevelMacro(level, s_sel_invul);
     s_sel_level = level;
     StartLabel();
@@ -1389,7 +1388,7 @@ static void DrawRewind(void) {
 
 static void DrawTouchPad(int dw, int dh);
 
-/* Shows s_pixels plus the overlay (menu when open, toast, turbo tag) and the touch pad. */
+/* Shows s_pixels, or the rewind filmstrip, plus the overlay (menu when open, toast, turbo tag) and the touch pad. */
 static void Present(void) {
     if (s_rom_prompt) DrawRomPrompt();   /* before the game starts: no PPU picture, WRAM or overlays yet */
     else {
@@ -2255,11 +2254,13 @@ static void AutosaveTick(void) {
     if (s_autosave_seconds > 0 && s_autosave_played >= (long)(s_autosave_seconds * NTSC_FPS)) Autosave();
 }
 
-/* Load a savestate during play (F5-F8, F9): 1 loaded, 0 none or unreadable, -1 from another build. */
-static int LoadStateLive(const char *path) {
+/* Load a savestate during play (the slots, F9, level select, --load-at): 1 loaded, 0 none or unreadable, -1 from another build.
+ * saved_frame, when given, gets the frame the state was saved at. */
+static int LoadStateLive(const char *path, uint32_t *saved_frame) {
     uint32_t hf = 0;
     if (!StateFromThisBuild(path)) return -1;
     if (!tlk_state_load(path, &hf)) return 0;
+    if (saved_frame) *saved_frame = hf;
     AutosaveRestart();
     TlkWideReset();
     if (input_path && !s_polled) frame = (long)hf;
@@ -2275,7 +2276,8 @@ static uint8_t *s_rw_buf;   /* one state, captured or restored */
 static size_t s_rw_cap;
 static uint64_t s_rw_ns, s_rw_captures;   /* for TLK_REWIND_STATS */
 
-/* A polled tape's read position isn't in a state, so a rewind would desync it. */
+/* Neither a polled tape's read position nor level select's scripted input is in a state, so a rewind would desync
+ * them. */
 static int RewindOn(void) { return s_rewind && !s_polled && s_macro_i >= s_macro_n; }
 
 static void RewindCapture(void) {
@@ -2287,9 +2289,10 @@ static void RewindCapture(void) {
     s_rw_captures++;
 }
 
-/* Opens the filmstrip on the present, which it captures first. 0 when there is nothing to go back to. */
+/* Opens the filmstrip on the present, which it captures first.
+ * 0 when rewind is off or there is nothing to go back to. */
 static int RewindOpen(void) {
-    if (!RewindOn()) { Toast("Rewind is off"); return 0; }
+    if (!RewindOn()) { Toast(s_rewind ? "Can't rewind now" : "Rewind is off"); return 0; }
     if (!tlk_rewind_count(s_rewind) || tlk_rewind_frame(s_rewind, 0) != frame) RewindCapture();
     if (tlk_rewind_count(s_rewind) < 2) { Toast("Nothing to rewind to yet"); return 0; }
     s_rw_open = 1;
@@ -2307,7 +2310,7 @@ static void RewindClose(void) {
     s_touch_hold = s_finger_n > 0;
 }
 
-/* Restores the entry `back` from the present and plays on from it. */
+/* Loads entry `back`, then resets what the host tracks across frames, as a state load does. */
 static int RewindTo(int back) {
     uint32_t hf = 0;
     const size_t n = tlk_rewind_state(s_rewind, back, s_rw_buf, s_rw_cap);
@@ -2351,11 +2354,13 @@ static void RewindHandle(RewindInput in) {
     }
 }
 
-static void RewindKey(SDL_Keycode k) {
+/* A held step key repeats, to scrub. A repeat of any other key is the key that opened the filmstrip still held. */
+static void RewindKey(SDL_Keycode k, int repeat) {
     if (k == SDLK_LEFT) RewindHandle(RW_OLDER);
     else if (k == SDLK_RIGHT) RewindHandle(RW_NEWER);
     else if (k == SDLK_DOWN || k == SDLK_PAGEDOWN) RewindHandle(RW_OLDER_1S);
     else if (k == SDLK_UP || k == SDLK_PAGEUP) RewindHandle(RW_NEWER_1S);
+    else if (repeat) return;
     else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) RewindHandle(RW_PLAY);
     else if (k == SDLK_ESCAPE || k == SDLK_BACKSPACE || k == SDLK_AC_BACK || k == SDLK_TAB) RewindHandle(RW_BACK);
 }
@@ -2399,7 +2404,7 @@ static int SaveSlot(int slot, char *msg, size_t n) {
 static int LoadSlot(int slot, char *msg, size_t n) {
     char path[1100];
     SlotPath(slot, path, sizeof path);
-    int r = LoadStateLive(path);
+    int r = LoadStateLive(path, NULL);
     if (r > 0) {
         if (s_practice) PrAfterLoad(0);
         snprintf(msg, n, "Loaded slot %d", slot);
@@ -2410,8 +2415,8 @@ static int LoadSlot(int slot, char *msg, size_t n) {
 static void HandleKey(const SDL_KeyboardEvent *ke) {
     int down = ke->down;
     SDL_Keycode k = ke->key;
-    if (s_rw_open) {   /* held keys repeat, to scrub */
-        if (down) RewindKey(k);
+    if (s_rw_open) {
+        if (down) RewindKey(k, ke->repeat);
         return;
     }
     if (s_menu_open) {
@@ -2448,7 +2453,7 @@ static void HandleKey(const SDL_KeyboardEvent *ke) {
         if (k == SDLK_F9 && s_practice) {
             char path[1100];
             PrRestartPath(path, sizeof path);
-            if (LoadStateLive(path) > 0) { PrAfterLoad(1); Toast("Restart level"); }
+            if (LoadStateLive(path, NULL) > 0) { PrAfterLoad(1); Toast("Restart level"); }
             else Toast("No level start yet");
             return;
         }
@@ -2556,6 +2561,27 @@ static void StKey(SDL_Keycode k, int down) {
     StPump();
 }
 static void StTap(SDL_Keycode k) { StKey(k, 1); StKey(k, 0); }
+/* A key held down long enough to repeat. */
+static void StKeyRepeat(SDL_Keycode k) {
+    SDL_KeyboardEvent ke;
+    SDL_zero(ke);
+    ke.type = SDL_EVENT_KEY_DOWN;
+    ke.key = k;
+    ke.down = true;
+    ke.repeat = true;
+    HandleKey(&ke);
+}
+/* A ring of n made-up states, the newest at the present frame, so opening the filmstrip captures nothing. */
+static void StFakeRing(int n) {
+    uint8_t fake[64] = { 0 };
+    if (!s_rewind) s_rewind = tlk_rewind_new(8);
+    tlk_rewind_clear(s_rewind);
+    for (int i = 0; i < n; i++) {
+        fake[0] = (uint8_t)i;
+        tlk_rewind_push(s_rewind, fake, sizeof fake, i * kRewindEvery, s_pixels);
+    }
+    frame = (n - 1) * kRewindEvery;
+}
 static void StPadEvent(SDL_GamepadButton b) {   /* button event without a device */
     SDL_Event ev;
     SDL_zero(ev);
@@ -2949,21 +2975,20 @@ static int RemapSelfTest(void) {
         StPump();
         StCheck(s_pad == NULL, "unplug closes it");
     }
-    /* Rewind's inputs, over a ring of made-up states: nothing is running, so only opening, stepping and leaving. */
+    /* Rewind's inputs, over a ring of made-up states. They have no state header, so a commit fails to load and
+     * empties the ring, which is how the checks below tell a commit from leaving. */
     if (s_menu_open) CloseMenu();
-    s_rewind = tlk_rewind_new(8);
-    uint8_t fake[64] = { 0 };
-    for (int i = 0; i < 8; i++) {
-        fake[0] = (uint8_t)i;
-        tlk_rewind_push(s_rewind, fake, sizeof fake, i * kRewindEvery, s_pixels);
-    }
-    frame = 7 * kRewindEvery;   /* the newest entry is the present, so opening captures nothing */
+    StFakeRing(8);
     StTap(SDLK_BACKSPACE);
     StCheck(s_rw_open && s_rw_sel == 0, "Backspace opens the filmstrip on the present");
+    StKeyRepeat(SDLK_BACKSPACE);
+    StCheck(s_rw_open, "Backspace held down keeps it open");
     StTap(SDLK_LEFT);
     StTap(SDLK_LEFT);
     StTap(SDLK_RIGHT);
     StCheck(s_rw_sel == 1, "Left steps back, Right forward");
+    StKeyRepeat(SDLK_LEFT);
+    StCheck(s_rw_sel == 2, "Left held down keeps stepping");
     StTap(SDLK_DOWN);
     StCheck(s_rw_sel == 7, "Down goes back a second, stopping at the oldest");
     StTap(SDLK_UP);
@@ -2972,17 +2997,37 @@ static int RemapSelfTest(void) {
     StCheck(s_rw_sel == 1, "pad d-pad left steps back");
     StTap(SDLK_Z);
     StCheck(s_rw_open && s_kbd_pad == 0, "a game key does nothing to the filmstrip or the game");
+    s_pad_hold = 0;
     StTap(SDLK_ESCAPE);
     StCheck(!s_rw_open && tlk_rewind_count(s_rewind) == 8 && frame == 7 * kRewindEvery,
             "Esc leaves the ring and the frame as they were");
+    StCheck(s_pad_hold, "after leaving, the pad waits to be released");
+    StTap(SDLK_BACKSPACE);
+    StTap(SDLK_LEFT);
+    StTap(SDLK_RETURN);
+    StCheck(!s_rw_open && tlk_rewind_count(s_rewind) == 0, "Enter commits the selection");
+    StFakeRing(8);
     StTap(SDLK_TAB);
     StCheck(MenuEnabled(NULL, &s_rows[R_REWIND]), "the Rewind row is on with history to go back to");
     MenuRun(NULL, &s_rows[R_REWIND]);
     StCheck(!s_menu_open && s_rw_open, "the Rewind row closes the menu and opens the filmstrip");
+    StPadEvent(SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+    StPadEvent(SDL_GAMEPAD_BUTTON_SOUTH);
+    StCheck(!s_rw_open && tlk_rewind_count(s_rewind) == 0, "pad A commits the selection");
+    StFakeRing(8);
+    StTap(SDLK_BACKSPACE);
     TouchRewindInput(0, TLK_PAD_LEFT);
     StCheck(s_rw_sel == 1, "touch d-pad left steps back");
     TouchRewindInput(0, TLK_PAD_B);
-    StCheck(!s_rw_open, "touch B leaves");
+    StCheck(!s_rw_open && tlk_rewind_count(s_rewind) == 8, "touch B leaves");
+    StFakeRing(1);
+    StTap(SDLK_BACKSPACE);
+    StCheck(!s_rw_open, "with only the present in the ring there is nothing to open");
+    StFakeRing(8);
+    s_macro_n = 1;
+    StTap(SDLK_BACKSPACE);
+    StCheck(!s_rw_open && !MenuEnabled(NULL, &s_rows[R_REWIND]), "rewind is off while level select plays its input");
+    s_macro_n = 0;
     s_polled = 1;
     StTap(SDLK_BACKSPACE);
     StCheck(!s_rw_open && !MenuEnabled(NULL, &s_rows[R_REWIND]), "rewind is off while a polled tape plays");
@@ -2990,6 +3035,18 @@ static int RemapSelfTest(void) {
     tlk_rewind_free(s_rewind);
     s_rewind = NULL;
     frame = 0;
+
+    char rec[600];
+    snprintf(rec, sizeof rec, "%s.rec", st_ini);
+    s_rec = fopen(rec, "w+b");
+    s_rec_from = 100;
+    for (int i = 0; i < 10; i++) fwrite("\1\0", 1, 2, s_rec);
+    RecCut(104);
+    fwrite("\2\0", 1, 2, s_rec);
+    fflush(s_rec);
+    StCheck(fseek(s_rec, 0, SEEK_END) == 0 && ftell(s_rec) == 10, "a rewind to the 5th frame keeps 4 words, then writes on");
+    RecStop("self-test");
+    remove(rec);
 
     ResetBindings();
     printf("remap_selftest: %s (%d failed)\n", s_st_fail ? "FAIL" : "PASS", s_st_fail);
@@ -3213,7 +3270,6 @@ int main(int argc, char **argv) {
     double wav_seconds = 10.0;
 
     int selftest = 0, menu_page = -1;
-    /* --rewind-at F:K,... rewinds K entries at frame F; --rewind-view F:K opens the filmstrip there instead. */
     enum { kMaxCliRewinds = 16 };
     struct { long at; int back, view, done; } cli_rw[kMaxCliRewinds];
     int cli_rw_n = 0, rw_shown = 0;
@@ -3471,9 +3527,9 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        if (s_menu_open || s_rw_open) {   /* paused: keep presenting the last frame plus the overlay */
+        if (s_menu_open || s_rw_open) {   /* paused: keep presenting the menu or the filmstrip */
             Present();
-            if (dump_window && (menu_shown || rw_shown)) { DumpWindow(dump_window); running = 0; }   /* screenshots */
+            if (dump_window && (menu_shown || rw_shown)) { DumpWindow(dump_window); running = 0; }   /* --menu-at, --rewind-view */
             SDL_Delay(16);
             deadline = SDL_GetTicksNS();
             continue;
@@ -3504,11 +3560,9 @@ int main(int argc, char **argv) {
         }
         if (load_at_path && frame == load_at) {
             uint32_t hf = 0;
-            if (!StateFromThisBuild(load_at_path) || !tlk_state_load(load_at_path, &hf)) { fprintf(stderr, "cannot load state %s\n", load_at_path); return 8; }
-            TlkWideReset();
-            AutosaveRestart();
-            if (s_rewind) tlk_rewind_clear(s_rewind);
-            printf("loaded_state=%s at_frame=%ld -> %u\n", load_at_path, frame, hf);
+            const long from = frame;
+            if (LoadStateLive(load_at_path, &hf) <= 0) { fprintf(stderr, "cannot load state %s\n", load_at_path); return 8; }
+            printf("loaded_state=%s at_frame=%ld -> %u\n", load_at_path, from, hf);
             frame = (long)hf;
             if (s_practice) PrAfterLoad(0);
             load_at_path = NULL;   /* once */
