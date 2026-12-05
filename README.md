@@ -48,6 +48,7 @@ that measured it.
   one-key level restart.
 - **Level select** with the debug menu's invulnerability (infinite health or infinite lives).
 - **Save states** in four slots, and a **turbo** key that runs the game up to 16x.
+- **Rewind**: Backspace shows recent play as a filmstrip. Pick a moment and play on from there.
 - **Remappable controls**: any key or gamepad button; pads can be plugged in mid-game.
 - **Speedruns included.** Four tool-assisted runs from TASVideos play back in sync to the end.
 
@@ -122,6 +123,7 @@ Everything else:
 | Tab or Esc | settings menu (the game pauses). In the menu, Esc goes back and closes; Tab resumes |
 | F1-F4 | save state to slot 1-4 |
 | F5-F8 (or Shift+F1-F4) | load slot 1-4 |
+| Backspace | rewind: pick a moment of recent play and play on from it |
 | ` (hold) | turbo: the game runs `turbo_speed` times faster (4 by default), sound muted. Pad: right stick click |
 | F9 | practice mode: restart the current level |
 | F11 or Alt+Enter | fullscreen |
@@ -147,6 +149,7 @@ back.
 
 | Section | What's in it |
 |---|---|
+| Save states | save and load the four slots, and Rewind |
 | Display | window scale, fullscreen, vsync, aspect, how much the menu dims the game |
 | Graphics | shader, scanlines, HD Mode 7, widescreen, its HUD and enemies, smooth and integer scaling |
 | Audio | sound on/off, volume |
@@ -229,6 +232,7 @@ Settings go in `tlk_sdl.ini` in the working directory (or the file in `$TLK_SDL_
     widescreen_enemies = as the game   ; or "out of view" (changes the game)
     turbo_speed = 4    ; 2-16, how much faster the game runs while turbo is held
     speedrun = off     ; or practice
+    rewind_seconds = 60   ; play kept to rewind to (0 = off, at most 300)
     ; keys use SDL key names
     turbo = `
     b = Z
@@ -268,6 +272,15 @@ Infinite health, Infinite lives) with Left/Right; nothing happens until you pres
 **Start <level>**. It goes back to power-on and plays the game's own debug menu (Options, B A R R Y) in about two
 seconds, so difficulty and options are the defaults. Invulnerable is that debug menu's INVUL option: infinite health
 refills health every frame, infinite lives puts the count back to 3 before each death.
+
+## Rewind
+
+Backspace, or Save states > Rewind in the menu, pauses the game and shows the moment you're at, with a strip of the
+moments around it. Left/Right step 0.1 s, Up/Down (or L/R) a second, and Enter (or pad A) plays on from the moment
+shown; Esc (or pad B) goes back to where you were. On the phone the touch pad does the same. The game keeps a state
+every 6 frames for the last `rewind_seconds` of play, 60 by default, in about 22 MB. Loading a state or starting a
+level from Level select starts the history again. A rewound run doesn't count for practice mode's best times, and
+`last_session.rec` keeps only the play you kept, so it still replays with `--input-raw`.
 
 ## Watching a speedrun
 

@@ -2913,3 +2913,53 @@ uvx pytest -q sync/tests                                            83 passed
 hunk keep the id. A core file, its header, a header reached through another, a header the runtime or a hunk
 includes, an indented include, and a new hunk each change it. The order of the core list doesn't, and a run with no
 core list or with a core file that doesn't exist fails.
+
+## Task RW: rewind with a filmstrip
+
+Backspace, or Save states > Rewind, pauses `tlk_sdl` on a filmstrip of the last `rewind_seconds` of play (60 by
+default). Left/Right step 0.1 s, Up/Down or L/R a second, Enter or pad A plays on from the moment shown, Esc or pad B
+goes back. The touch pad drives it on the phone. Plan: agent-home `projects/tlk-recomp/plans/tlk-recomp-rewind-spec.md`.
+
+A rewind is a state load from memory. `tlk_savestate.c` now writes and reads a state in memory, and the file
+functions call those, so a rewind restores exactly what a file state restores and the file format is unchanged.
+That file is core, so the build id moved to `1f60361f9c4a-lp64le` and earlier states stop loading. snesrecomp's
+`snes_rewind.c` snapshots without TLK's resume PC and fiber discard, so TLK keeps its own ring (`runner/tlk_rewind.c`,
+front end, outside the build id).
+
+The ring keeps the newest state whole and each older one as its XOR with the next newer one, written as zero runs
+and literal bytes. A state is 316,015 bytes, and 6 frames of level 1 change about 4,600 of them. 1,000 captures over
+a 6,000-frame run of `check_rewind.sh`'s tape (4,000 frames of input, then none): 118.6 µs each on average on the desktop (with other gates running), and a
+full ring of 601 entries holds 4.5 MB of states plus 17 MB of 128x112 thumbnails.
+
+`tlk_sdl` captures every 6th frame in live play and with `--input`/`--input-raw`, never with `--input-polled`, whose
+read position isn't in a state. A rewind sets `frame` to the state's frame, cuts `last_session.rec` back to it (so
+the recording replays the play that was kept), marks a practice run ineligible, and clears the audio queue. A state
+load or level select empties the ring. `--rewind-at F:K` and `--rewind-view F:K` drive it from the command line.
+
+`scripts/check_rewind.sh` rewinds four times in one run, one of them reaching back past an earlier rewind, and
+checks where each lands, that the run ends on the hashes of a run that never rewound, that `last_session.rec` holds
+the kept play and replays to them, that a state load empties the ring, that `rewind_seconds = 0` refuses, and that
+six damaged state files are refused. A test-gaps audit ran mutants against the first version of the gate. A ring
+that kept the abandoned entries still matched, because every rewind replays the same input. The gate now checks the
+landing frames.
+
+```
+scripts/check_rewind.sh                                     REWIND MATCH (16 checks)
+cd build && ctest                                           10/10 (tlk_rewind: 15 cases, also under ASan/UBSan)
+tlk_sdl --selftest-remap                                    PASS (0 failed)
+scripts/compare_modes.sh 600 3000                           MATCH (57ccb8d5, c897f389)
+scripts/check_idle_lle.sh                                   IDLE MATCH frames=12000 every=5
+scripts/check_native_decomp.sh 3000                         IDENTICAL
+scripts/check_all_tapes.sh -s                               70 MATCH, 0 MISMATCH (the play tape tool made 70 here)
+tlk_headless save f3000, load in a new process, f6000       same as uninterrupted: f d4d83ed6 wram 6a1b5497
+scripts/check_state_resume.sh l05_random 9000 ...           RESUME MATCH
+All Bugs tape, default vs --lle --ram-log, 60,648 frames    IDENTICAL
+exit width check                                            0 WRONG
+uvx pytest -q tools/tests; sync/tests                       41 passed 4 skipped; 83 passed
+tlk_sdl --rewind-view 3000:25 --dump-window, desktop        filmstrip as designed; after --rewind-at 3000:25, play
+                                                            resumes at 2850 with the "Rewound 2.5 s" toast
+```
+
+Not run here: the 6987M gates and All Bugs against BizHawk (no movies or BizHawk RAM logs on this machine), the
+Windows build (no MinGW here), the cross-device check, and rewind on the phone. The core gates ran before a
+comment-only edit to the savestate header, which moved the id from `97f302b4a79f` to the one above.

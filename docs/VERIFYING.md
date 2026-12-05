@@ -38,6 +38,7 @@ The level tapes start from the debug-menu level select (`tools/re/level_select.m
 | Native decompressor | `scripts/check_native_decomp.sh 3000` | `IDENTICAL` |
 | Save / load | `tlk_headless --frames 3000 --save-at 3000 s.state`, then `--load s.state --frames 6000` in a new process | same hash as an uninterrupted run |
 | Unit tests | `(cd build && ctest --output-on-failure)` | `100% tests passed` |
+| Rewind | `scripts/check_rewind.sh`: four rewinds in one run, then the same input, against a run with no rewinds; where each lands; the input recording of the kept play; a state load emptying the history; `rewind_seconds = 0`; damaged states refused | `REWIND MATCH` |
 | Save / resume | `scripts/check_state_resume.sh build/playtapes/l05_random.tape 9000 600=Title,2 1450=Hakuna,8 4000=Hakuna,6`: saves, resumes in new processes, the autosave and the build-id guard | `RESUME MATCH` |
 | Android unit tests | `scripts/build_android.sh` runs them before it packages | `BUILD SUCCESSFUL` |
 | Cross-device states | `scripts/check_cross_device_state.sh` with the same commit's APK on the phone: a PC state played on the phone and a phone state played here | `CROSS-DEVICE MATCH` |
