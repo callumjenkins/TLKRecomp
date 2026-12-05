@@ -14,6 +14,7 @@
 
 #include "common_rtl.h"
 #include "cpu_state.h"
+#include "snes/ppu.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,6 +71,8 @@ int tlk_state_load_mem(const uint8_t *in, size_t len, uint32_t *host_frame) {
         return 0;
     tlk_fiber_discard();
     if (!RtlRollbackLoadFromMemory(in + sizeof h, (size_t)h.blob_len)) return 0;
+    /* Frames are drawn from the last two fields' register journals, which belong to the run being left. */
+    ppu_rasterReset();
     tlk_bfd_resume_pc_set(h.resume_pc);
     tlk_bfd_wai_halted_set(h.wai_halted);
     tlk_snes_short_field_set(h.short_field);

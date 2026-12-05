@@ -99,4 +99,18 @@ rc=0
 run on --frames 610 --load "$work/good.state" >/dev/null || rc=$?
 check "the state they were made from loads" "$rc" 0
 
+# The bonus stage at the start of level 10's play tape draws its background from registers the game writes
+# mid-frame. A load that kept the previous run's record of those writes drew every other frame without it.
+pt="$ROOT/build/playtapes/l10_random.tape"
+if [ -f "$pt" ]; then
+    pictures() { grep '^frame=' | tail -n 17 | sed -E 's/(frame_sha256=.{12}).*/\1/' | tr '\n' ' '; }
+    at=$(seq -s, 1885 1901)
+    want=$(run on --input "$pt" --frames 2060 --hash-at "$at" | pictures)
+    check "the picture after a rewind" "$(run on --input "$pt" --frames 2060 --rewind-at 2001:20 --hash-at "$at" | pictures)" "$want"
+    check "the picture after a slot load" "$(run on --input "$pt" --frames 2060 --save-at 1884 "$work/l10.state" \
+        --load-at 2001 "$work/l10.state" --hash-at "$at" | pictures)" "$want"
+else
+    echo "SKIP     the picture after a rewind or a load: no $pt (tools/make_play_tapes.py makes it)"
+fi
+
 [ $fail = 0 ] && echo "REWIND MATCH" || { echo "REWIND MISMATCH"; exit 1; }
