@@ -50,13 +50,13 @@ static int Restores(const TlkRewind *r, int back, const uint8_t *want, size_t wa
     return ok;
 }
 
-/* Pushes count states of the given lengths, each a small change from the last, and keeps them for comparison. */
 typedef struct {
     uint8_t *state[16];
     size_t len[16];
     int count;
 } Pushed;
 
+/* Pushes count states of the given lengths, each a small change from the last, and keeps them for comparison. */
 static void PushAll(TlkRewind *r, Pushed *p, const size_t *lens, int count, int every) {
     uint8_t *pic;
     for (int i = 0; i < count; i++) {
@@ -95,7 +95,7 @@ static void codec_roundtrip_scattered_changes(void) {
     tlk_rewind_free(r);
 }
 
-static void codec_zero_run_longer_than_a_run_field(void) {
+static void codec_zero_run_needing_a_multibyte_count(void) {
     TlkRewind *r = tlk_rewind_new(4);
     uint8_t *a = Mutate(NULL, 0, 200001, 1), *b = (uint8_t *)malloc(200001), *pic = Picture(0);
     memcpy(b, a, 200001);
@@ -229,10 +229,72 @@ static void ring_of_one_keeps_the_newest(void) {
     tlk_rewind_free(r);
 }
 
+static void ring_thumbnail_keeps_colour_and_place(void) {
+    uint8_t *pic = Picture(0);
+    for (int y = 0; y < 224; y++)
+        for (int x = 0; x < 256; x++) {   /* red on the left half, blue on the right; XRGB8888 is B, G, R, X */
+            uint8_t *p = pic + ((size_t)y * 256 + (size_t)x) * 4;
+            p[0] = x < 128 ? 0 : 248, p[1] = 0, p[2] = x < 128 ? 248 : 0;
+        }
+    /* The bottom right thumbnail pixel averages greens 0, 0, 252, 252 from its 2x2 block. */
+    pic[((size_t)222 * 256 + 255) * 4 + 1] = 252;
+    pic[((size_t)223 * 256 + 255) * 4 + 1] = 252;
+    TlkRewind *r = tlk_rewind_new(2);
+    uint8_t s[8] = { 0 };
+    tlk_rewind_push(r, s, sizeof s, 0, pic);
+    const uint16_t *t = tlk_rewind_thumb(r, 0);
+    CHECK(t[0] == 31 << 11, "top left is red: %04x", t[0]);
+    CHECK(t[TLK_REWIND_THUMB_W - 1] == 31, "top right is blue: %04x", t[TLK_REWIND_THUMB_W - 1]);
+    const uint16_t corner = t[TLK_REWIND_THUMB_W * TLK_REWIND_THUMB_H - 1];
+    CHECK(corner == (uint16_t)(31 | (126 >> 2) << 5), "bottom right averages its block: %04x", corner);
+    free(pic);
+    tlk_rewind_free(r);
+}
+
+static void ring_bytes_match_a_ring_that_never_held_more(void) {
+    Pushed p = { 0 };
+    const size_t lens[6] = { 4096, 4096, 4096, 4096, 4096, 4096 };
+    TlkRewind *full = tlk_rewind_new(4);
+    PushAll(full, &p, lens, 6, 20);
+    TlkRewind *last4 = tlk_rewind_new(4), *first4 = tlk_rewind_new(8), *committed = tlk_rewind_new(8);
+    uint8_t *pic = Picture(0);
+    for (int i = 2; i < 6; i++) tlk_rewind_push(last4, p.state[i], p.len[i], i, pic);
+    CHECK(tlk_rewind_bytes(full) == tlk_rewind_bytes(last4), "after dropping the oldest: %zu, want %zu",
+          tlk_rewind_bytes(full), tlk_rewind_bytes(last4));
+    for (int i = 0; i < 6; i++) tlk_rewind_push(committed, p.state[i], p.len[i], i, pic);
+    tlk_rewind_drop_newer(committed, 2);
+    for (int i = 0; i < 4; i++) tlk_rewind_push(first4, p.state[i], p.len[i], i, pic);
+    CHECK(tlk_rewind_bytes(committed) == tlk_rewind_bytes(first4), "after a commit: %zu, want %zu",
+          tlk_rewind_bytes(committed), tlk_rewind_bytes(first4));
+    free(pic);
+    FreeAll(&p);
+    tlk_rewind_free(full), tlk_rewind_free(last4), tlk_rewind_free(first4);
+    tlk_rewind_free(committed);
+}
+
+static void ring_commit_after_wrapping(void) {
+    TlkRewind *r = tlk_rewind_new(4);
+    Pushed p = { 0 };
+    const size_t lens[6] = { 4096, 4096, 4096, 4096, 4096, 4096 };
+    PushAll(r, &p, lens, 6, 20);   /* six into four: the ring has wrapped */
+    tlk_rewind_drop_newer(r, 2);
+    const size_t more[2] = { 4096, 4096 };
+    PushAll(r, &p, more, 2, 20);
+    const int want[4] = { 7, 6, 3, 2 };
+    for (int back = 0; back < 4; back++)
+        CHECK(Restores(r, back, p.state[want[back]], 4096) && tlk_rewind_frame(r, back) == 100 + want[back] * 6,
+              "entry %d is push %d", back, want[back]);
+    tlk_rewind_drop_newer(r, tlk_rewind_count(r));
+    tlk_rewind_drop_newer(r, 0);
+    CHECK(tlk_rewind_count(r) == 4 && Restores(r, 0, p.state[7], 4096), "dropping none, or past the end, changes nothing");
+    FreeAll(&p);
+    tlk_rewind_free(r);
+}
+
 int main(void) {
     codec_roundtrip_unchanged();
     codec_roundtrip_scattered_changes();
-    codec_zero_run_longer_than_a_run_field();
+    codec_zero_run_needing_a_multibyte_count();
     codec_lengths_differ_both_ways();
     ring_each_entry_restores_its_snapshot();
     ring_full_drops_the_oldest();
@@ -242,6 +304,9 @@ int main(void) {
     ring_off_holds_nothing();
     ring_clear_empties();
     ring_of_one_keeps_the_newest();
+    ring_thumbnail_keeps_colour_and_place();
+    ring_bytes_match_a_ring_that_never_held_more();
+    ring_commit_after_wrapping();
     if (s_failed) fprintf(stderr, "%d failed\n", s_failed);
     else printf("tlk_rewind: ok\n");
     return s_failed != 0;

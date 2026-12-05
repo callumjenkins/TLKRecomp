@@ -25,7 +25,7 @@ struct TlkRewind {
     size_t diff_bytes;
 };
 
-/* A zero run shorter than this costs more as two counts than as literal bytes. */
+/* Zero runs shorter than this stay in the literal, where they cost at most a byte more than two counts would. */
 enum { kMinZeroRun = 4 };
 
 static Entry *At(const TlkRewind *r, int back) { return &r->entries[(r->first + back) % r->capacity]; }
