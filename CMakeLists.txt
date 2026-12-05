@@ -155,6 +155,7 @@ if(TLK_BUILD_HOSTS)
     set(TLK_SDL_SOURCES ${TLK_COMMON_SOURCES}
         ${TLK_RUNNER_DIR}/sdl_main.c
         ${TLK_RUNNER_DIR}/tlk_touch.c
+        ${TLK_RUNNER_DIR}/tlk_rewind.c
         ${TLK_RUNNER_DIR}/tlk_scanlines.c
         ${TLK_RUNNER_DIR}/tlk_video.c
         ${TLK_RUNNER_DIR}/tlk_assets.c)
@@ -303,6 +304,9 @@ if(NOT ANDROID)
         target_link_libraries(tlk_scanlines_test PRIVATE m)
     endif()
     add_test(NAME tlk_scanlines COMMAND tlk_scanlines_test)
+    add_executable(tlk_rewind_test tests/tlk_rewind_test.c runner/tlk_rewind.c)
+    target_include_directories(tlk_rewind_test PRIVATE runner)
+    add_test(NAME tlk_rewind COMMAND tlk_rewind_test)
     add_executable(tlk_saveinfo_test tests/tlk_saveinfo_test.c runner/tlk_saveinfo.c)
     target_include_directories(tlk_saveinfo_test PRIVATE runner)
     set(tlk_saveinfo_dir "${CMAKE_CURRENT_BINARY_DIR}/tlk_saveinfo_test.d")
